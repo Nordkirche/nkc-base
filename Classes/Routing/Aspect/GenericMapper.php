@@ -125,7 +125,12 @@ class GenericMapper implements PersistedMappableAspectInterface, StaticMappableA
 
     public function resolve(string $value): ?string
     {
-        return $this->findByRouteFieldValue($value)['object_id'] ?? null;
+        $objectId = $this->findByRouteFieldValue($value)['object_id'] ?? null;
+        if ($objectId === null && ctype_digit(ltrim($value, '/'))) {
+            // generate() falls back to the plain identifier when no slug could be stored
+            return ltrim($value, '/');
+        }
+        return $objectId;
     }
 
     protected function createQueryBuilder(): QueryBuilder
@@ -213,14 +218,34 @@ class GenericMapper implements PersistedMappableAspectInterface, StaticMappableA
      */
     protected function unify(string $slug): string
     {
-        $candidate = $slug;
-        for ($count = 1; $this->findByRouteFieldValue($candidate) !== null; $count++) {
-            if ($count > static::MAX_UNIFY_ATTEMPTS) {
-                return '';
-            }
-            $candidate = $slug . '-' . $count;
+        if ($this->findByRouteFieldValue($slug) === null) {
+            return $slug;
         }
-        return $candidate;
+        // Suffixes in use with one query: frequent titles ("Gottesdienst mit Abendmahl")
+        // have thousands of entries, counting up query by query gave up after
+        // MAX_UNIFY_ATTEMPTS and produced links that could not be resolved
+        $prefix = $slug . '-';
+        $queryBuilder = $this->createQueryBuilder();
+        $slugs = $queryBuilder
+            ->select('slug')
+            ->from(static::TABLE_NAME)
+            ->where(
+                $queryBuilder->expr()->eq('object_name', $queryBuilder->createNamedParameter($this->getObjectName(), Connection::PARAM_STR)),
+                $queryBuilder->expr()->like('slug', $queryBuilder->createNamedParameter($queryBuilder->escapeLikeWildcards($prefix) . '%', Connection::PARAM_STR))
+            )
+            ->executeQuery()
+            ->fetchFirstColumn();
+        $used = [];
+        foreach ($slugs as $existing) {
+            $suffix = substr((string)$existing, strlen($prefix));
+            if ($suffix !== '' && ctype_digit($suffix)) {
+                $used[$suffix] = true;
+            }
+        }
+        // Lowest free number, like counting up -1, -2, ... but without a query per step
+        for ($count = 1; isset($used[(string)$count]); $count++) {
+        }
+        return $prefix . $count;
     }
 
     protected function getObjectName(): string
